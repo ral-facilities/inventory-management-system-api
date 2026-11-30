@@ -37,14 +37,7 @@ class ManufacturerService:
         """
         code = utils.generate_code(manufacturer.name, "manufacturer")
         return self._manufacturer_repository.create(
-            ManufacturerIn(
-                name=manufacturer.name,
-                code=code,
-                url=manufacturer.url,
-                address=manufacturer.address,
-                telephone=manufacturer.telephone,
-                modified_by=username,
-            )
+            ManufacturerIn(**{**manufacturer.model_dump(), "code": code, "modified_by": username})
         )
 
     def get(self, manufacturer_id: str) -> Optional[ManufacturerOut]:

@@ -63,17 +63,7 @@ class SystemService:
         # Create the system
         code = utils.generate_code(system.name, "system")
         return self._system_repository.create(
-            SystemIn(
-                parent_id=system.parent_id,
-                name=system.name,
-                type_id=system.type_id,
-                description=system.description,
-                location=system.location,
-                owner=system.owner,
-                importance=system.importance,
-                code=code,
-                modified_by=username,
-            )
+            SystemIn(**{**system.model_dump(), "code": code, "modified_by": username})
         )
 
     def get(self, system_id: str) -> Optional[SystemOut]:
