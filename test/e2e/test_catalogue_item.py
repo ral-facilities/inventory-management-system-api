@@ -1220,6 +1220,45 @@ class TestUpdate(UpdateDSL):
         self.patch_catalogue_item(catalogue_item_id, {"catalogue_category_id": new_catalogue_category_id})
         self.check_patch_catalogue_item_success(CATALOGUE_ITEM_GET_DATA_WITH_ALL_PROPERTIES)
 
+    def test_partial_update_catalogue_category_id_remaps_item_properties(self):
+        """Test that moving a catalogue item to a category with identical properties also remaps the property IDs
+        of any items belonging to it, not just the catalogue item itself."""
+
+        catalogue_item_id = self.post_catalogue_item_and_prerequisites_with_properties(
+            CATALOGUE_ITEM_DATA_WITH_ALL_PROPERTIES
+        )
+
+        response = self.test_client.post("/v1/systems", json=SYSTEM_POST_DATA_STORAGE_NO_PARENT_A)
+        system_id = response.json()["id"]
+
+        item_post = E2ETestHelpers.replace_property_names_with_ids_in_properties(
+            {
+                "is_defective": False,
+                "catalogue_item_id": catalogue_item_id,
+                "system_id": system_id,
+                "usage_status_id": USAGE_STATUS_GET_DATA_NEW["id"],
+                "properties": CATALOGUE_ITEM_DATA_WITH_ALL_PROPERTIES["properties"],
+            },
+            self.property_name_id_dict,
+        )
+        item_id = self.test_client.post("/v1/items", json=item_post).json()["id"]
+        old_property_name_id_dict = dict(self.property_name_id_dict)
+
+        new_catalogue_category_id = self.post_catalogue_category(
+            {**BASE_CATALOGUE_CATEGORY_DATA_WITH_PROPERTIES_MM, "name": "Another category"}
+        )
+        new_property_name_id_dict = dict(self.property_name_id_dict)
+
+        self.patch_catalogue_item(catalogue_item_id, {"catalogue_category_id": new_catalogue_category_id})
+        self.check_patch_catalogue_item_success(CATALOGUE_ITEM_GET_DATA_WITH_ALL_PROPERTIES)
+
+        item_property_ids_by_name = {
+            prop["name"]: prop["id"] for prop in self.test_client.get(f"/v1/items/{item_id}").json()["properties"]
+        }
+        for name, new_id in new_property_name_id_dict.items():
+            assert item_property_ids_by_name[name] == new_id
+            assert old_property_name_id_dict[name] != new_id
+
     def test_partial_update_catalogue_category_id_and_properties_with_same_defined_properties(self):
         """Test updating the `catalogue_category_id` and `properties` of a catalogue item when both the old and new
         catalogue category has identical properties."""

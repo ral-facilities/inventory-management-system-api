@@ -27,9 +27,11 @@ from inventory_management_system_api.core.exceptions import (
 )
 from inventory_management_system_api.core.object_storage_api_client import ObjectStorageAPIClient
 from inventory_management_system_api.models.catalogue_item import CatalogueItemIn, CatalogueItemOut
+from inventory_management_system_api.models.item import ItemIn
 from inventory_management_system_api.models.setting import SparesDefinitionOut
 from inventory_management_system_api.repositories.catalogue_category import CatalogueCategoryRepo
 from inventory_management_system_api.repositories.catalogue_item import CatalogueItemRepo
+from inventory_management_system_api.repositories.item import ItemRepo
 from inventory_management_system_api.repositories.manufacturer import ManufacturerRepo
 from inventory_management_system_api.repositories.setting import SettingRepo
 from inventory_management_system_api.schemas.catalogue_item import (
@@ -51,20 +53,23 @@ class CatalogueItemService:
         self,
         catalogue_item_repository: Annotated[CatalogueItemRepo, Depends(CatalogueItemRepo)],
         catalogue_category_repository: Annotated[CatalogueCategoryRepo, Depends(CatalogueCategoryRepo)],
+        item_repository: Annotated[ItemRepo, Depends(ItemRepo)],
         manufacturer_repository: Annotated[ManufacturerRepo, Depends(ManufacturerRepo)],
         setting_repository: Annotated[SettingRepo, Depends(SettingRepo)],
     ) -> None:
         """
-        Initialise the `CatalogueItemService` with `CatalogueItemRepo`, `CatalogueCategoryRepo` and `ManufacturerRepo`
-        repos.
+        Initialise the `CatalogueItemService` with `CatalogueItemRepo`, `CatalogueCategoryRepo`, `ItemRepo` and
+        `ManufacturerRepo` repos.
 
         :param catalogue_item_repository: The `CatalogueItemRepo` repository to use.
         :param catalogue_category_repository: The `CatalogueCategoryRepo` repository to use.
+        :param item_repository: The `ItemRepo` repository to use.
         :param manufacturer_repository: The `ManufacturerRepo` repository to use.
         :param setting_repository: The `SettingRepo` repository to use.
         """
         self._catalogue_item_repository = catalogue_item_repository
         self._catalogue_category_repository = catalogue_category_repository
+        self._item_repository = item_repository
         self._manufacturer_repository = manufacturer_repository
         self._setting_repository = setting_repository
 
@@ -190,11 +195,19 @@ class CatalogueItemService:
 
     # pylint:disable=too-many-branches
     # pylint:disable=too-many-locals
+    # pylint:disable=too-many-statements
     def update(self, catalogue_item_id: str, catalogue_item: CatalogueItemPatchSchema) -> CatalogueItemOut:
         """
         Update a catalogue item by its ID.
 
         If the properties are being updated, it also processes them.
+
+        Moving a catalogue item to a different catalogue category without supplying new properties is only
+        permitted when the destination category defines exactly the same properties as the current one (ignoring
+        IDs). When this happens, the property IDs of the catalogue item, and of every item belonging to it, are
+        remapped to those of the new catalogue category. If new properties are supplied as part of the same
+        request, they are instead processed against the destination category directly, and no remapping occurs
+        (this is only possible when the catalogue item has no items).
 
         :param catalogue_item_id: The ID of the catalogue item to update.
         :param catalogue_item: The catalogue item containing the fields that need to be updated.
@@ -223,6 +236,8 @@ class CatalogueItemService:
                 )
 
         catalogue_category = None
+        remapping_item_properties = False
+        old_to_new_property_id_map: dict[str, str] = {}
         if (
             "catalogue_category_id" in update_data
             and catalogue_item.catalogue_category_id != stored_catalogue_item.catalogue_category_id
@@ -237,8 +252,11 @@ class CatalogueItemService:
                 raise NonLeafCatalogueCategoryError("Cannot add catalogue item to a non-leaf catalogue category")
 
             # If the catalogue category ID is updated but no catalogue item properties are supplied then we
-            # only allow the item to be moved provided that the two categories expect exactly the same properties
+            # only allow the item to be moved provided that the two categories expect exactly the same properties.
+            # The property IDs of the catalogue item, and of any items belonging to it, then need remapping to the
+            # new catalogue category's property IDs.
             if "properties" not in update_data:
+                remapping_item_properties = True
                 current_catalogue_category = self._catalogue_category_repository.get(
                     stored_catalogue_item.catalogue_category_id
                 )
@@ -251,17 +269,16 @@ class CatalogueItemService:
                 if len(current_catalogue_category.properties) != len(catalogue_category.properties):
                     raise InvalidActionError(invalid_action_error_message)
 
-                old_to_new_id_map = {}
                 for current_catalogue_category_prop, catalogue_category_prop in zip(
                     current_catalogue_category.properties, catalogue_category.properties
                 ):
                     if not current_catalogue_category_prop.is_equal_without_id(catalogue_category_prop):
                         raise InvalidActionError(invalid_action_error_message)
-                    old_to_new_id_map[current_catalogue_category_prop.id] = catalogue_category_prop.id
+                    old_to_new_property_id_map[current_catalogue_category_prop.id] = catalogue_category_prop.id
 
                 # The IDs of the properties need to be updated to those of the new catalogue category
                 for stored_catalogue_item_prop in stored_catalogue_item.properties:
-                    stored_catalogue_item_prop.id = old_to_new_id_map[stored_catalogue_item_prop.id]
+                    stored_catalogue_item_prop.id = old_to_new_property_id_map[stored_catalogue_item_prop.id]
 
         if "manufacturer_id" in update_data and catalogue_item.manufacturer_id != stored_catalogue_item.manufacturer_id:
             manufacturer = self._manufacturer_repository.get(catalogue_item.manufacturer_id)
@@ -288,10 +305,37 @@ class CatalogueItemService:
             supplied_properties = catalogue_item.properties
             update_data["properties"] = utils.process_properties(defined_properties, supplied_properties)
 
-        return self._catalogue_item_repository.update(
-            catalogue_item_id,
-            CatalogueItemIn(**{**stored_catalogue_item.model_dump(), **update_data}),
-        )
+        catalogue_item_in = CatalogueItemIn(**{**stored_catalogue_item.model_dump(), **update_data})
+
+        if not remapping_item_properties:
+            return self._catalogue_item_repository.update(catalogue_item_id, catalogue_item_in)
+
+        # Moving to a new catalogue category also requires remapping the property IDs of every item belonging to
+        # this catalogue item, so both updates need to succeed or fail together
+        with start_session_transaction("moving catalogue item to a different catalogue category") as session:
+            updated_catalogue_item = self._catalogue_item_repository.update(
+                catalogue_item_id, catalogue_item_in, session=session
+            )
+            self._remap_item_property_ids(catalogue_item_id, old_to_new_property_id_map, session=session)
+        return updated_catalogue_item
+
+    def _remap_item_property_ids(
+        self, catalogue_item_id: str, old_to_new_property_id_map: dict[str, str], session: ClientSession
+    ) -> None:
+        """
+        Remaps the property IDs of every item belonging to a catalogue item, mirroring the remap already applied to
+        the catalogue item's own properties when it is moved to a different catalogue category.
+
+        :param catalogue_item_id: The ID of the catalogue item whose items should be updated.
+        :param old_to_new_property_id_map: Mapping of each property ID in the catalogue item's previous catalogue
+                                           category to the corresponding property ID in its new one.
+        :param session: PyMongo ClientSession to use for database operations.
+        """
+        items = self._item_repository.list(system_id=None, catalogue_item_id=catalogue_item_id, session=session)
+        for item in items:
+            for item_property in item.properties:
+                item_property.id = old_to_new_property_id_map[item_property.id]
+            self._item_repository.update(item.id, ItemIn(**item.model_dump()), session=session)
 
     def delete(self, catalogue_item_id: str, access_token: Optional[str] = None) -> None:
         """

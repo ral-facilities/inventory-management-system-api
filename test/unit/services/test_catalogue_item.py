@@ -23,10 +23,12 @@ from test.mock_data import (
     CATALOGUE_ITEM_DATA_REQUIRED_VALUES_ONLY,
     CATALOGUE_ITEM_DATA_WITH_ALL_PROPERTIES,
     CATALOGUE_ITEM_OUT_DATA_NOT_OBSOLETE_NO_PROPERTIES,
+    ITEM_DATA_NEW_WITH_ALL_PROPERTIES,
     MANUFACTURER_IN_DATA_A,
     MANUFACTURER_OUT_DATA_A,
     PROPERTY_DATA_BOOLEAN_MANDATORY_TRUE,
     PROPERTY_DATA_NUMBER_NON_MANDATORY_WITH_MM_UNIT_42,
+    USAGE_STATUS_GET_DATA_NEW,
 )
 from test.unit.services.conftest import BaseCatalogueServiceDSL, ServiceTestHelpers
 from typing import Optional
@@ -46,6 +48,7 @@ from inventory_management_system_api.core.exceptions import (
 )
 from inventory_management_system_api.models.catalogue_category import CatalogueCategoryIn, CatalogueCategoryOut
 from inventory_management_system_api.models.catalogue_item import CatalogueItemIn, CatalogueItemOut
+from inventory_management_system_api.models.item import ItemIn, ItemOut
 from inventory_management_system_api.models.manufacturer import ManufacturerIn, ManufacturerOut
 from inventory_management_system_api.models.setting import SparesDefinitionOut
 from inventory_management_system_api.schemas.catalogue_item import (
@@ -66,9 +69,12 @@ from inventory_management_system_api.services.catalogue_item import CatalogueIte
 class CatalogueItemServiceDSL(BaseCatalogueServiceDSL):
     """Base class for `CatalogueItemService` unit tests."""
 
+    # pylint:disable=too-many-instance-attributes
     wrapped_utils: Mock
+    mock_start_session_transaction: Mock
     mock_catalogue_item_repository: Mock
     mock_catalogue_category_repository: Mock
+    mock_item_repository: Mock
     mock_manufacturer_repository: Mock
     mock_unit_repository: Mock
     mock_setting_repository: Mock
@@ -76,11 +82,14 @@ class CatalogueItemServiceDSL(BaseCatalogueServiceDSL):
 
     mock_session = MagicMock()
 
+    # pylint:disable=too-many-arguments
+    # pylint:disable=too-many-positional-arguments
     @pytest.fixture(autouse=True)
     def setup(
         self,
         catalogue_item_repository_mock,
         catalogue_category_repository_mock,
+        item_repository_mock,
         manufacturer_repository_mock,
         unit_repository_mock,
         setting_repository_mock,
@@ -93,14 +102,20 @@ class CatalogueItemServiceDSL(BaseCatalogueServiceDSL):
 
         self.mock_catalogue_item_repository = catalogue_item_repository_mock
         self.mock_catalogue_category_repository = catalogue_category_repository_mock
+        self.mock_item_repository = item_repository_mock
         self.mock_manufacturer_repository = manufacturer_repository_mock
         self.mock_unit_repository = unit_repository_mock
         self.mock_setting_repository = setting_repository_mock
         self.catalogue_item_service = catalogue_item_service
 
-        with patch("inventory_management_system_api.services.catalogue_item.utils", wraps=utils) as wrapped_utils:
-            self.wrapped_utils = wrapped_utils
-            yield
+        with patch(
+            "inventory_management_system_api.services.catalogue_item.start_session_transaction"
+        ) as mocked_start_session_transaction:
+            self.mock_start_session_transaction = mocked_start_session_transaction
+
+            with patch("inventory_management_system_api.services.catalogue_item.utils", wraps=utils) as wrapped_utils:
+                self.wrapped_utils = wrapped_utils
+                yield
 
 
 class CreateDSL(CatalogueItemServiceDSL):
@@ -594,6 +609,8 @@ class UpdateDSL(CatalogueItemServiceDSL):
     _catalogue_item_patch: CatalogueItemPatchSchema
     _expected_catalogue_item_in: CatalogueItemIn
     _expected_catalogue_item_out: MagicMock
+    _stored_items: list[ItemOut]
+    _expected_item_ins: list[ItemIn]
     _updated_catalogue_item_id: str
     _updated_catalogue_item: MagicMock
     _update_exception: pytest.ExceptionInfo
@@ -605,6 +622,7 @@ class UpdateDSL(CatalogueItemServiceDSL):
     _updating_properties: bool
 
     # pylint:disable=too-many-arguments
+    # pylint:disable=too-many-locals
     # pylint:disable=too-many-positional-arguments
     def mock_update(
         self,
@@ -613,6 +631,7 @@ class UpdateDSL(CatalogueItemServiceDSL):
         stored_catalogue_item_data: Optional[dict],
         stored_catalogue_category_in_data: Optional[dict] = None,
         new_catalogue_category_in_data: Optional[dict] = None,
+        items_data: Optional[list[dict]] = None,
         new_manufacturer_in_data: Optional[dict] = None,
         new_obsolete_replacement_catalogue_item_data: Optional[dict] = None,
         has_child_elements: bool = False,
@@ -632,6 +651,9 @@ class UpdateDSL(CatalogueItemServiceDSL):
         :param new_catalogue_category_in_data: Either `None` or a dictionary containing the catalogue category data for
                                                the new stored catalogue category as would be required for a
                                                `CatalogueCategoryIn` database model.
+        :param items_data: Either `None` or a list of dictionaries, each containing the basic data for an item
+                           belonging to the catalogue item as would be required for an `ItemPostSchema` but without
+                           any mandatory IDs or property IDs. Only used when moving to a different catalogue category.
         :param new_manufacturer_in_data: Either `None` or a dictionary containing the manufacturer data for the new
                                          stored manufacturer as would be required for a `ManufacturerIn` database model.
         :param new_obsolete_replacement_catalogue_item_data: Either `None` or a dictionary containing the basic
@@ -730,6 +752,39 @@ class UpdateDSL(CatalogueItemServiceDSL):
                         else None
                     ),
                 )
+
+        # If any items belong to this catalogue item, moving it should remap their property IDs in exactly the same
+        # way as the catalogue item's own properties
+        self._stored_items = []
+        self._expected_item_ins = []
+        if self._moving_catalogue_item:
+            for item_data in items_data or []:
+                item_properties_data = item_data.get("properties", [])
+                stored_item_properties_in, _ = self.construct_properties_in_and_post_with_ids(
+                    self._stored_catalogue_category_in.properties, item_properties_data
+                )
+                stored_item = ItemOut(
+                    **ItemIn(
+                        **{**item_data, "properties": stored_item_properties_in},
+                        catalogue_item_id=catalogue_item_id,
+                        system_id=str(ObjectId()),
+                        usage_status=USAGE_STATUS_GET_DATA_NEW["value"],
+                    ).model_dump(),
+                    id=str(ObjectId()),
+                )
+                self._stored_items.append(stored_item)
+
+                # The expected result once remapped to the new catalogue category is only well-defined when a new
+                # catalogue category was actually found
+                if self._new_catalogue_category_in:
+                    remapped_item_properties_in, _ = self.construct_properties_in_and_post_with_ids(
+                        self._new_catalogue_category_in.properties, item_properties_data
+                    )
+                    self._expected_item_ins.append(
+                        ItemIn(**{**stored_item.model_dump(), "properties": remapped_item_properties_in})
+                    )
+
+            self.mock_item_repository.list.return_value = self._stored_items
 
         self._updating_manufacturer = (
             "manufacturer_id" in catalogue_item_update_data
@@ -895,6 +950,31 @@ class UpdateDSL(CatalogueItemServiceDSL):
         else:
             self.wrapped_utils.process_properties.assert_not_called()
 
+        # Moving without supplying new properties remaps the property IDs of every item belonging to this catalogue
+        # item inside the same transaction used to update the catalogue item itself.
+        if (
+            self._moving_catalogue_item
+            and self._catalogue_item_patch.catalogue_category_id
+            and self._catalogue_item_patch.properties is None
+        ):
+            self.mock_start_session_transaction.assert_called_once_with(
+                "moving catalogue item to a different catalogue category"
+            )
+            expected_session = self.mock_start_session_transaction.return_value.__enter__.return_value
+
+            self.mock_item_repository.list.assert_called_once_with(
+                system_id=None, catalogue_item_id=self._updated_catalogue_item_id, session=expected_session
+            )
+            assert self.mock_item_repository.update.call_count == len(self._stored_items)
+            for stored_item, expected_item_in in zip(self._stored_items, self._expected_item_ins):
+                self.mock_item_repository.update.assert_any_call(
+                    stored_item.id, expected_item_in, session=expected_session
+                )
+        else:
+            self.mock_start_session_transaction.assert_not_called()
+            self.mock_item_repository.list.assert_not_called()
+            self.mock_item_repository.update.assert_not_called()
+
         assert self._updated_catalogue_item == self._expected_catalogue_item_out
 
     def check_update_failed_with_exception(self, message: str) -> None:
@@ -906,6 +986,8 @@ class UpdateDSL(CatalogueItemServiceDSL):
         """
 
         self.mock_catalogue_item_repository.update.assert_not_called()
+        self.mock_item_repository.list.assert_not_called()
+        self.mock_item_repository.update.assert_not_called()
 
         assert str(self._update_exception.value) == message
 
@@ -960,6 +1042,9 @@ class TestUpdate(UpdateDSL):
     def test_update_catalogue_category_id_with_same_defined_properties(self):
         """Test updating the catalogue item's `catalogue_category_id` when both the old and new catalogue category has
         identical properties.
+
+        Also covers that the property IDs of any items belonging to the catalogue item are remapped to the new
+        catalogue category's property IDs in the same way as the catalogue item's own properties.
         """
 
         catalogue_item_id = str(ObjectId())
@@ -970,6 +1055,7 @@ class TestUpdate(UpdateDSL):
             stored_catalogue_item_data=CATALOGUE_ITEM_DATA_WITH_ALL_PROPERTIES,
             stored_catalogue_category_in_data=CATALOGUE_CATEGORY_IN_DATA_LEAF_NO_PARENT_WITH_PROPERTIES_MM,
             new_catalogue_category_in_data=CATALOGUE_CATEGORY_IN_DATA_LEAF_NO_PARENT_WITH_PROPERTIES_MM,
+            items_data=[ITEM_DATA_NEW_WITH_ALL_PROPERTIES],
         )
         self.call_update(catalogue_item_id)
         self.check_update_success()
